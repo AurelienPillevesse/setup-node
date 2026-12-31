@@ -24,15 +24,27 @@ export const restoreCache = async (
   const platform = process.env.RUNNER_OS;
   const arch = os.arch();
 
-  const cachePaths = await getCacheDirectories(
-    packageManagerInfo,
-    cacheDependencyPath
-  );
-  core.saveState(State.CachePaths, cachePaths);
   const lockFilePath = cacheDependencyPath
     ? cacheDependencyPath
     : findLockFile(packageManagerInfo);
-  const fileHash = await glob.hashFiles(lockFilePath);
+  // Cache-directory discovery (package-manager subprocesses), lockfile
+  // hashing (glob + hash) and the Yarn Berry check (another subprocess)
+  // are independent; run them concurrently instead of serially. The
+  // Berry result is still awaited after the primary key is saved, as
+  // before, and the catch guard only prevents an unhandled rejection
+  // when an earlier step throws first.
+  const isManagedByYarnBerryPromise = repoHasYarnBerryManagedDependencies(
+    packageManagerInfo,
+    cacheDependencyPath
+  );
+  isManagedByYarnBerryPromise.catch(() => {});
+  const [cachePaths, fileHash] = await Promise.all([
+    getCacheDirectories(packageManagerInfo, cacheDependencyPath).then(paths => {
+      core.saveState(State.CachePaths, paths);
+      return paths;
+    }),
+    glob.hashFiles(lockFilePath)
+  ]);
 
   if (!fileHash) {
     throw new Error(
@@ -47,10 +59,7 @@ export const restoreCache = async (
   core.saveState(State.CachePrimaryKey, primaryKey);
   core.setOutput('cache-primary-key', primaryKey);
 
-  const isManagedByYarnBerry = await repoHasYarnBerryManagedDependencies(
-    packageManagerInfo,
-    cacheDependencyPath
-  );
+  const isManagedByYarnBerry = await isManagedByYarnBerryPromise;
   let cacheKey: string | undefined;
   if (isManagedByYarnBerry) {
     core.info(

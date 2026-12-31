@@ -118,7 +118,11 @@ export const getPackageManagerInfo = async (packageManager: string) => {
  *  it contains expensive IO operation and thus should be memoized
  */
 
-let projectDirectoriesMemoized: string[] | null = null;
+// Memoize the promise itself, not only its result: cache-directory
+// discovery and the Yarn Berry check run concurrently and both need
+// these directories, so a result-only memo would let both callers
+// expand the glob before either one stores its result.
+let projectDirectoriesMemoized: Promise<string[]> | null = null;
 /**
  * unit test must reset memoized variables
  */
@@ -131,13 +135,9 @@ export const resetProjectDirectoriesMemoized = () =>
  *                              expected to be the result of `core.getInput('cache-dependency-path')`
  * @return list of directories and possible
  */
-const getProjectDirectoriesFromCacheDependencyPath = async (
+const computeProjectDirectoriesFromCacheDependencyPath = async (
   cacheDependencyPath: string
 ): Promise<string[]> => {
-  if (projectDirectoriesMemoized !== null) {
-    return projectDirectoriesMemoized;
-  }
-
   const globber = await glob.create(cacheDependencyPath);
   const cacheDependenciesPaths = await globber.glob();
 
@@ -152,9 +152,14 @@ const getProjectDirectoriesFromCacheDependencyPath = async (
       `No existing directories found containing cache-dependency-path="${cacheDependencyPath}"`
     );
 
-  projectDirectoriesMemoized = existingDirectories;
   return existingDirectories;
 };
+
+const getProjectDirectoriesFromCacheDependencyPath = (
+  cacheDependencyPath: string
+): Promise<string[]> =>
+  (projectDirectoriesMemoized ??=
+    computeProjectDirectoriesFromCacheDependencyPath(cacheDependencyPath));
 
 /**
  * Finds the cache directories configured for the repo if cache-dependency-path is not empty

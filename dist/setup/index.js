@@ -99878,6 +99878,10 @@ const getPackageManagerInfo = async (packageManager) => {
  *
  *  it contains expensive IO operation and thus should be memoized
  */
+// Memoize the promise itself, not only its result: cache-directory
+// discovery and the Yarn Berry check run concurrently and both need
+// these directories, so a result-only memo would let both callers
+// expand the glob before either one stores its result.
 let projectDirectoriesMemoized = null;
 /**
  * unit test must reset memoized variables
@@ -99890,10 +99894,7 @@ const resetProjectDirectoriesMemoized = () => (projectDirectoriesMemoized = null
  *                              expected to be the result of `core.getInput('cache-dependency-path')`
  * @return list of directories and possible
  */
-const getProjectDirectoriesFromCacheDependencyPath = async (cacheDependencyPath) => {
-    if (projectDirectoriesMemoized !== null) {
-        return projectDirectoriesMemoized;
-    }
+const computeProjectDirectoriesFromCacheDependencyPath = async (cacheDependencyPath) => {
     const globber = await create(cacheDependencyPath);
     const cacheDependenciesPaths = await globber.glob();
     const existingDirectories = cacheDependenciesPaths
@@ -99903,9 +99904,10 @@ const getProjectDirectoriesFromCacheDependencyPath = async (cacheDependencyPath)
         .filter(directory => external_fs_default().lstatSync(directory).isDirectory());
     if (!existingDirectories.length)
         warning(`No existing directories found containing cache-dependency-path="${cacheDependencyPath}"`);
-    projectDirectoriesMemoized = existingDirectories;
     return existingDirectories;
 };
+const getProjectDirectoriesFromCacheDependencyPath = (cacheDependencyPath) => (projectDirectoriesMemoized ??=
+    computeProjectDirectoriesFromCacheDependencyPath(cacheDependencyPath));
 /**
  * Finds the cache directories configured for the repo if cache-dependency-path is not empty
  * @param packageManagerInfo - an object having getCacheFolderPath method specific to given PM
@@ -100033,12 +100035,24 @@ const cache_restore_restoreCache = async (packageManager, cacheDependencyPath) =
     }
     const platform = process.env.RUNNER_OS;
     const arch = external_os_default().arch();
-    const cachePaths = await getCacheDirectories(packageManagerInfo, cacheDependencyPath);
-    saveState(State.CachePaths, cachePaths);
     const lockFilePath = cacheDependencyPath
         ? cacheDependencyPath
         : findLockFile(packageManagerInfo);
-    const fileHash = await glob_hashFiles(lockFilePath);
+    // Cache-directory discovery (package-manager subprocesses), lockfile
+    // hashing (glob + hash) and the Yarn Berry check (another subprocess)
+    // are independent; run them concurrently instead of serially. The
+    // Berry result is still awaited after the primary key is saved, as
+    // before, and the catch guard only prevents an unhandled rejection
+    // when an earlier step throws first.
+    const isManagedByYarnBerryPromise = repoHasYarnBerryManagedDependencies(packageManagerInfo, cacheDependencyPath);
+    isManagedByYarnBerryPromise.catch(() => { });
+    const [cachePaths, fileHash] = await Promise.all([
+        getCacheDirectories(packageManagerInfo, cacheDependencyPath).then(paths => {
+            saveState(State.CachePaths, paths);
+            return paths;
+        }),
+        glob_hashFiles(lockFilePath)
+    ]);
     if (!fileHash) {
         throw new Error('Some specified paths were not resolved, unable to cache dependencies.');
     }
@@ -100047,7 +100061,7 @@ const cache_restore_restoreCache = async (packageManager, cacheDependencyPath) =
     core_debug(`primary key is ${primaryKey}`);
     saveState(State.CachePrimaryKey, primaryKey);
     setOutput('cache-primary-key', primaryKey);
-    const isManagedByYarnBerry = await repoHasYarnBerryManagedDependencies(packageManagerInfo, cacheDependencyPath);
+    const isManagedByYarnBerry = await isManagedByYarnBerryPromise;
     let cacheKey;
     if (isManagedByYarnBerry) {
         core_info('All dependencies are managed locally by yarn3, the previous cache can be used');

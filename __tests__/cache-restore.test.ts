@@ -264,6 +264,85 @@ describe('cache-restore', () => {
     );
   });
 
+  describe('Cache restore preparation', () => {
+    const flushMicrotasks = async () => {
+      await new Promise(resolve => setImmediate(resolve));
+    };
+
+    it('starts the Yarn Berry check and lockfile hashing while cache directory discovery is still pending', async () => {
+      setWorkspaceFor('yarn');
+      const commands: string[] = [];
+      const resolvers = new Map<
+        string,
+        (value: {stdout: string; stderr: string; exitCode: number}) => void
+      >();
+      getExecOutputSpy.mockImplementation((command: any) => {
+        commands.push(command);
+        return new Promise(resolve => {
+          resolvers.set(command, resolve);
+        });
+      });
+
+      const pending = restoreCache('yarn', '');
+      await flushMicrotasks();
+
+      // `yarn --version` (cache directory discovery) has not resolved yet,
+      // but the Berry check subprocess and the lockfile hash already started.
+      expect(commands).toContain('yarn --version');
+      expect(commands).toContain('yarn config get enableGlobalCache');
+      expect(hashFilesSpy).toHaveBeenCalledTimes(1);
+      expect(saveStateSpy).not.toHaveBeenCalled();
+
+      resolvers.get('yarn --version')!({
+        stdout: '2.1.2',
+        stderr: '',
+        exitCode: 0
+      });
+      await flushMicrotasks();
+      resolvers.get('yarn config get cacheFolder')!({
+        stdout: yarn2CachePath,
+        stderr: '',
+        exitCode: 0
+      });
+      resolvers.get('yarn config get enableGlobalCache')!({
+        stdout: 'true',
+        stderr: '',
+        exitCode: 0
+      });
+      await pending;
+
+      expect(saveStateSpy.mock.calls.map(call => call[0])).toEqual([
+        'CACHE_PATHS',
+        'CACHE_KEY',
+        'CACHE_RESULT'
+      ]);
+      expect(infoSpy).toHaveBeenCalledWith(
+        `Cache restored from key: node-cache-${platform}-${arch}-yarn-${yarnFileHash}`
+      );
+    });
+
+    it('saves the cache paths before failing on an unresolvable lockfile hash', async () => {
+      setWorkspaceFor('npm');
+      getExecOutputSpy.mockImplementation(async () => ({
+        stdout: npmCachePath,
+        stderr: '',
+        exitCode: 0
+      }));
+      (hashFilesSpy as jest.Mock<typeof glob.hashFiles>).mockImplementation(
+        async () => ''
+      );
+
+      await expect(restoreCache('npm', '')).rejects.toThrow(
+        'Some specified paths were not resolved, unable to cache dependencies.'
+      );
+      expect(saveStateSpy).toHaveBeenCalledWith('CACHE_PATHS', [npmCachePath]);
+      expect(saveStateSpy).not.toHaveBeenCalledWith(
+        'CACHE_KEY',
+        expect.anything()
+      );
+    });
+  });
+
   afterEach(() => {
     if (originalGithubWorkspace === undefined) {
       delete process.env['GITHUB_WORKSPACE'];
